@@ -3,6 +3,7 @@ import CoreGraphics
 import SwiftUI
 import Combine
 import QuartzCore
+import Carbon.HIToolbox
 
 @MainActor
 final class SurfaceViewport: ObservableObject {
@@ -908,6 +909,109 @@ final class WindowManager {
         var persistent: Bool
     }
 
+    private var temporaryHideMonitor: Any?
+    private var temporaryHideShortcuts: [HotkeyService] = []
+    private var temporaryHideRestore: Task<Void, Never>?
+    private var temporarilyHiddenDisplayID: String?
+
+    private func startTemporaryHide() {
+        temporaryHideMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseUp, .otherMouseUp, .pressure, .swipe, .magnify, .rotate]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let window = event.window,
+                      let id = self.hoveredExpandedDisplay(eventWindow: window),
+                      let binding = NotchTemporaryHideBinding(event: event),
+                      binding.roles & 1 != 0 else { return event }
+                self.temporarilyHide(displayID: id)
+                return nil
+            }
+        }
+        for (index, code) in [kVK_ANSI_H, kVK_ANSI_J, kVK_ANSI_K].enumerated() {
+            let binding = NotchTemporaryHideBinding.shortcuts[index]
+            let notification = Notification.Name("HaloTemporaryHideShortcut\(index)")
+            let service = HotkeyService(identifierID: UInt32(500 + index), notificationName: notification)
+            temporaryHideShortcuts.append(service)
+            NotificationCenter.default.publisher(for: notification)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    if self.temporarilyHiddenDisplayID != nil {
+                        if binding.roles & 2 != 0 { self.restoreTemporaryHide() }
+                    } else if binding.roles & 1 != 0, let id = self.hoveredExpandedDisplay() {
+                        self.temporarilyHide(displayID: id)
+                    }
+                }
+                .store(in: &subscriptions)
+            let refresh = {
+                if binding.roles == 0 { service.stop() }
+                else { _ = service.register(code: UInt32(code), modifiers: UInt32(controlKey | optionKey | cmdKey)) }
+            }
+            refresh()
+            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .map { _ in binding.roles }
+                .removeDuplicates()
+                .receive(on: RunLoop.main)
+                .sink { _ in refresh() }
+                .store(in: &subscriptions)
+        }
+    }
+
+    private func hoveredExpandedDisplay(eventWindow: NSWindow? = nil) -> String? {
+        guard temporarilyHiddenDisplayID == nil else { return nil }
+        let point = NSEvent.mouseLocation
+        return hosts.first { _, host in
+            host.state.presentationExpanded && !host.state.editingGeometry && host.panel.isVisible
+                && host.panel.frame.contains(point) && (eventWindow == nil || eventWindow === host.panel)
+        }?.key
+    }
+
+    private func temporarilyHide(displayID: String) {
+        guard let host = hosts[displayID] else { return }
+        temporarilyHiddenDisplayID = displayID
+        host.state.collapseTask?.cancel()
+        host.state.hoverExpandTask?.cancel()
+        host.panel.ignoresMouseEvents = true
+        let duration = temporaryHideAnimationDuration(host)
+        let delay = UserDefaults.standard.object(forKey: "HaloTemporaryHideSeconds") as? Double ?? 8
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            host.panel.animator().alphaValue = 0
+            host.ambientPanel.animator().alphaValue = 0
+        }
+        temporaryHideRestore = Task { @MainActor [weak self, weak host] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, let self else { return }
+            host?.panel.orderOut(nil)
+            host?.ambientPanel.orderOut(nil)
+            try? await Task.sleep(for: .seconds(min(120, max(1, delay))))
+            guard !Task.isCancelled else { return }
+            self.restoreTemporaryHide()
+        }
+    }
+
+    private func temporaryHideAnimationDuration(_ host: Host) -> Double {
+        host.state.theme.animations && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.18 : 0
+    }
+
+    private func restoreTemporaryHide() {
+        guard let id = temporarilyHiddenDisplayID else { return }
+        temporarilyHiddenDisplayID = nil
+        temporaryHideRestore?.cancel()
+        temporaryHideRestore = nil
+        guard let host = hosts[id] else { return }
+        host.panel.ignoresMouseEvents = false
+        host.panel.orderFrontRegardless()
+        if store.workspace.settings.resolvedNotchMode != .simple && HaloFeatureAccess.shared.allows(.notchAmbient) {
+            host.ambientPanel.order(.below, relativeTo: host.panel.windowNumber)
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = temporaryHideAnimationDuration(host)
+            host.panel.animator().alphaValue = 1
+            host.ambientPanel.animator().alphaValue = 1
+        }
+    }
+
     private var activityExpiry: DispatchWorkItem?
     private var mediaWidthHint: Double?
     private var hudNotchExpansion: HUDNotchExpansion?
@@ -972,6 +1076,7 @@ final class WindowManager {
     }
 
     func start() {
+        startTemporaryHide()
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.reconcile() }.store(in: &subscriptions)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
@@ -2732,6 +2837,13 @@ final class WindowManager {
     }
 
     func stop() {
+        temporaryHideRestore?.cancel()
+        temporaryHideRestore = nil
+        temporarilyHiddenDisplayID = nil
+        if let temporaryHideMonitor { NSEvent.removeMonitor(temporaryHideMonitor) }
+        temporaryHideMonitor = nil
+        temporaryHideShortcuts.forEach { $0.stop() }
+        temporaryHideShortcuts.removeAll()
         endSettingsSurfacePreview()
         activityExpiry?.cancel()
         hudNotchHideWork?.cancel(); hudNotchHideWork = nil
@@ -3928,7 +4040,7 @@ final class WindowManager {
                     }
                 // Ambient is ordered first and is mouse-pass-through; the normal Halo panel
                 // remains the interactive/top owner of the notch.
-                host.ambientPanel.orderFrontRegardless()
+                if id != temporarilyHiddenDisplayID { host.ambientPanel.orderFrontRegardless() }
                 host.contextCompactSizeSubscription = host.state.$contextPreferredCompactWidth.dropFirst().removeDuplicates(by: { lhs, rhs in
                     switch (lhs, rhs) {
                     case (nil, nil): return true
@@ -4040,8 +4152,14 @@ final class WindowManager {
                                        synchronizeClosedGeometry: true,
                                        closedCameraFrame: self.physicalCameraFrame(for: geometry))
                 }
-                host.panel.orderFrontRegardless()
-                host.ambientPanel.order(.below, relativeTo: host.panel.windowNumber)
+                if id != temporarilyHiddenDisplayID {
+                    host.panel.orderFrontRegardless()
+                    host.ambientPanel.order(.below, relativeTo: host.panel.windowNumber)
+                } else {
+                    host.panel.ignoresMouseEvents = true
+                    host.panel.orderOut(nil)
+                    host.ambientPanel.orderOut(nil)
+                }
                 hosts[id] = host
                 if let forced = settingsPreviewTarget(for: id) {
                     if settingsSurfacePreviewPreviousExpanded[id] == nil {
@@ -4059,7 +4177,7 @@ final class WindowManager {
                     refreshGeometryEditorPanels()
                 }
             }
-            if !simpleMode && access.allows(.notchAmbient) {
+            if id != temporarilyHiddenDisplayID && !simpleMode && access.allows(.notchAmbient) {
                 host.ambientPanel.order(.below, relativeTo: host.panel.windowNumber)
             } else if host.ambientPanel.isVisible {
                 host.ambientPanel.orderOut(nil)

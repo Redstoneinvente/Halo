@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct TouchpadNotchSettingsView: View {
@@ -140,6 +141,76 @@ struct TouchpadNotchSettingsView: View {
         LabeledContent(title) {
             Slider(value: value, in: 0.1...5, step: 0.1)
             Text(String(format: "%.1f s", value.wrappedValue)).monospacedDigit().frame(width: 48)
+        }
+    }
+}
+
+enum NotchTemporaryHideBinding: String, CaseIterable {
+    case doubleClick = "Double-click or double-tap"
+    case middleClick = "Middle-click"
+    case forceClick = "Force click"
+    case swipe = "Swipe"
+    case pinch = "Pinch"
+    case rotate = "Rotate"
+    case shortcutH = "Control–Option–Command–H"
+    case shortcutJ = "Control–Option–Command–J"
+    case shortcutK = "Control–Option–Command–K"
+
+    static let shortcuts: [Self] = [.shortcutH, .shortcutJ, .shortcutK]
+    var preferenceKey: String { "HaloTemporaryHide." + rawValue }
+    var defaultRoles: Int { self == .shortcutH ? 3 : 0 }
+    var roles: Int { UserDefaults.standard.object(forKey: preferenceKey) as? Int ?? defaultRoles }
+
+    init?(event: NSEvent) {
+        switch event.type {
+        case .leftMouseUp where event.clickCount == 2: self = .doubleClick
+        case .otherMouseUp where event.buttonNumber == 2: self = .middleClick
+        case .pressure where event.stage == 2: self = .forceClick
+        case .swipe where event.deltaX != 0 || event.deltaY != 0: self = .swipe
+        case .magnify where abs(event.magnification) >= 0.015: self = .pinch
+        case .rotate where abs(event.rotation) >= 2: self = .rotate
+        default: return nil
+        }
+    }
+}
+
+struct NotchTemporaryHideSettings: View {
+    @AppStorage("HaloTemporaryHideSeconds") private var seconds = 8.0
+
+    var body: some View {
+        Section("Temporarily hide Halo") {
+            Text("Use a hide input over the open notch to reach the menu bar. Restore shortcuts work anywhere.")
+                .foregroundStyle(.secondary)
+            Stepper("Automatically restore after \\(Int(seconds)) seconds", value: $seconds, in: 1...120)
+            ForEach(NotchTemporaryHideBinding.allCases, id: \.self) { binding in
+                NotchTemporaryHideBindingRow(binding: binding)
+            }
+        }
+    }
+}
+
+private struct NotchTemporaryHideBindingRow: View {
+    let binding: NotchTemporaryHideBinding
+    @AppStorage private var roles: Int
+
+    init(binding: NotchTemporaryHideBinding) {
+        self.binding = binding
+        _roles = AppStorage(wrappedValue: binding.defaultRoles, binding.preferenceKey)
+    }
+
+    var body: some View {
+        if NotchTemporaryHideBinding.shortcuts.contains(binding) {
+            Picker(binding.rawValue, selection: $roles) {
+                Text("Off").tag(0)
+                Text("Hide").tag(1)
+                Text("Restore").tag(2)
+                Text("Hide and restore").tag(3)
+            }
+        } else {
+            Toggle(binding.rawValue, isOn: Binding(
+                get: { roles == 1 },
+                set: { roles = $0 ? 1 : 0 }
+            ))
         }
     }
 }

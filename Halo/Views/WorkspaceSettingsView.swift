@@ -453,6 +453,7 @@ struct SettingsView: View {
         case "Touchpad Notch":
             TouchpadNotchSettingsView()
         case "General":
+            NotchTemporaryHideSettings()
             Section("Welcome to Halo") {
                 Text("Your workspace, within reach.").font(.title2.bold())
                 Text(featureAccess.isFull
