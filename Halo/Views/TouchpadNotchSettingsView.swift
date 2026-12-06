@@ -181,7 +181,15 @@ struct NotchTemporaryHideSettings: View {
         Section("Temporarily hide Halo") {
             Text("Use a hide input over the open notch to reach the menu bar. Restore shortcuts work anywhere.")
                 .foregroundStyle(.secondary)
-            Stepper("Automatically restore after \\(Int(seconds)) seconds", value: $seconds, in: 1...120)
+            HStack {
+                Text("Restore delay")
+                Spacer()
+                Text("\(Int(seconds)) seconds")
+                    .monospacedDigit()
+                Stepper("Restore delay", value: $seconds, in: 1...120)
+                    .labelsHidden()
+                    .fixedSize()
+            }
             ForEach(NotchTemporaryHideBinding.allCases, id: \.self) { binding in
                 NotchTemporaryHideBindingRow(binding: binding)
             }
